@@ -1,9 +1,10 @@
 """
 Bayesian fitting for the Epoch Capabilities Index (ECI).
 
-Implements the IRT curve as the mean of a per-observation Beta 
-likelihood sampled by MCMC. See the README's "Bayesian fit" section 
-for the model, the priors, and how results are mapped onto the ECI scale.
+Implements the IRT curve as the mean of a per-observation Beta
+likelihood sampled by MCMC, censored by default below 1% and above 99%.
+See the README's "Bayesian fit" section for the model, the priors, and how
+results are mapped onto the ECI scale.
 
 Besides the priors dataclass, two public entry points build
 and fit the model: :func:`build_bayesian_model` assembles the plain
@@ -35,7 +36,7 @@ import pytensor.tensor as pt
 from pymc.distributions.transforms import ZeroSumTransform
 from pymc.step_methods.hmc.quadpotential import QuadPotentialFull
 
-from .evaluation import evaluate_fit
+from .evaluation import DEFAULT_CENSOR, evaluate_fit
 
 # The anchor model names are matched against the "Model" column of the fit
 # input, i.e. the Airtable "Model aggregation" names. Renaming an aggregation
@@ -48,9 +49,18 @@ DEFAULT_ANCHOR_ECI_HIGH = 150.0
 
 _MIN_ANCHOR_SPREAD = 1e-12
 
-# Keeps the Beta parameters away from 0 when the curve saturates; well inside
-# the clipping applied to the observed scores.
+# Keeps the Beta parameters away from 0 when the curve saturates.
 _MU_EPS = 1e-6
+
+# Below this log probability the censored tails switch from log(betainc) to
+# its asymptotic form. log(betainc) underflows to -inf (with NaN gradients)
+# near -700; well above that, the asymptotic form is already exact to far
+# below a nat.
+_TAIL_SWITCH = -300.0
+# The asymptotic form is used only where its series ratio is below this; at
+# 0.9 the geometric correction is off by at most log(10) nats, against a log
+# probability below _TAIL_SWITCH.
+_MAX_TAIL_RATIO = 0.9
 
 # The Beta's SD at mu = 0.5 is 1 / (2 sqrt(kappa + 1)), which reaches 0.5 only
 # as kappa -> 0, so the per-benchmark SD must stay below it.
@@ -75,6 +85,9 @@ _COV_DRAWS = 2000
 # Weight on the diagonal when shrinking the estimated covariance, which keeps it
 # well conditioned however few draws it came from.
 _COV_SHRINKAGE = 0.1
+# A pilot chain with more than this share of divergent draws is stuck and is
+# left out of the covariance and the starting points.
+_MAX_CHAIN_DIVERGENCE = 0.5
 # A fit passes the convergence checks with no divergences, every bulk ESS at
 # least this, and every r_hat at most _MAX_RHAT.
 _MIN_ESS = 400
@@ -163,13 +176,88 @@ def _index_data(df: pd.DataFrame):
     )
 
 
-def _prepare_performance(df: pd.DataFrame, performance_clip_eps: float) -> np.ndarray:
-    """Validate the observed scores and clip them into the Beta's open support."""
+def _validate_censor(censor: "tuple[float, float] | None") -> None:
+    if censor is None:
+        return
+    lower, upper = censor
+    if not 0.0 < lower < upper < 1.0:
+        raise ValueError(f"censor bounds must satisfy 0 < lower < upper < 1, got {censor}")
+
+
+def _validated_performance(df: pd.DataFrame) -> np.ndarray:
     performance = df["performance"].to_numpy(dtype=float)
     if np.isnan(performance).any():
         raise ValueError("Performance data contains NaN values")
     if (performance < 0).any() or (performance > 1).any():
         raise ValueError("Performance scores must be in [0, 1] range")
+    return performance
+
+
+def _log_beta_lower_tail(x: float, a, b):
+    """log P(Y <= x) for Y ~ Beta(a, b), elementwise, finite however far into
+    the tail x sits.
+
+    PyMC's own log CDF is log(betainc), which underflows to -inf near -700,
+    and its gradient to NaN; NUTS cannot recover from either. Past
+    _TAIL_SWITCH this uses the series
+    I_x(a, b) = x^a (1 - x)^b / (a B(a, b)) * 2F1(a + b, 1; a + 1; x),
+    with the hypergeometric factor replaced by the geometric sum of its first
+    term ratio r = x (a + b) / (a + 1). That far out the mean is many SDs
+    from x, so r is well below 1 and the error is a tiny fraction of a nat.
+    The unused branch gets harmless parameters (a = b = 1) so its NaN
+    gradient cannot leak through the switch.
+    """
+    log_beta = pt.gammaln(a) + pt.gammaln(b) - pt.gammaln(a + b)
+    ratio = x * (a + b) / (a + 1.0)
+    asymptotic = (
+        a * np.log(x) + b * np.log1p(-x) - pt.log(a) - log_beta
+        - pt.log1p(-pt.minimum(ratio, _MAX_TAIL_RATIO))
+    )
+    # The series only converges for ratio < 1; past that x sits above the
+    # bulk (a huge b with a tiny a can make the leading term look far into
+    # the tail when the probability is near 1), and the direct form is fine.
+    far = (asymptotic < _TAIL_SWITCH) & (ratio < _MAX_TAIL_RATIO)
+    direct = pt.log(pt.betainc(pt.switch(far, 1.0, a), pt.switch(far, 1.0, b), x))
+    return pt.switch(far, asymptotic, direct)
+
+
+def _censored_beta(name: str, mu, kappa, performance: np.ndarray, censor: tuple[float, float]):
+    """The observed scores as a Beta censored to ``censor``.
+
+    A score at or below ``lower`` contributes log P(y <= lower), one at or
+    above ``upper`` log P(y >= upper), and the rest the Beta density. The
+    three sets of rows are fixed by the data, so each branch is evaluated only
+    on its own rows: the incomplete beta is far dearer than the density.
+    Replicates are Beta draws clipped to the bounds, i.e. censored the same way.
+    """
+    lower, upper = censor
+    observed = np.clip(performance, lower, upper)
+    low = np.flatnonzero(performance <= lower)
+    high = np.flatnonzero(performance >= upper)
+    mid = np.flatnonzero((performance > lower) & (performance < upper))
+
+    def logp(value, mu, kappa):
+        a, b = mu * kappa, (1.0 - mu) * kappa
+        out = pt.zeros_like(value)
+        out = pt.set_subtensor(
+            out[mid], pm.logp(pm.Beta.dist(a[mid], b[mid]), value[mid])
+        )
+        out = pt.set_subtensor(out[low], _log_beta_lower_tail(lower, a[low], b[low]))
+        # P(Y >= upper) for Beta(a, b) is P(Y' <= 1 - upper) for Beta(b, a).
+        return pt.set_subtensor(
+            out[high], _log_beta_lower_tail(1.0 - upper, b[high], a[high])
+        )
+
+    def random(mu, kappa, rng=None, size=None):
+        draws = rng.beta(mu * kappa, (1.0 - mu) * kappa, size=size)
+        return np.clip(draws, lower, upper)
+
+    return pm.CustomDist(name, mu, kappa, logp=logp, random=random, observed=observed)
+
+
+def _prepare_performance(df: pd.DataFrame, performance_clip_eps: float) -> np.ndarray:
+    """Validate the observed scores and clip them into the Beta's open support."""
+    performance = _validated_performance(df)
     at_boundary = ((performance <= 0) | (performance >= 1)).sum()
     if performance_clip_eps <= 0:
         if at_boundary:
@@ -185,6 +273,7 @@ def build_bayesian_model(
     df: pd.DataFrame,
     priors: BayesianPriors = BayesianPriors(),
     performance_clip_eps: float = 1e-3,
+    censor: "tuple[float, float] | None" = DEFAULT_CENSOR,
 ) -> pm.Model:
     """
     Build the PyMC model, ready to sample from or inspect.
@@ -193,7 +282,14 @@ def build_bayesian_model(
         df: DataFrame with columns model_id, benchmark_id, performance,
             benchmark, Model.
         priors: hyperpriors; see :class:`BayesianPriors`.
-        performance_clip_eps: clip performance into [eps, 1 - eps]. The Beta
+        censor: (lower, upper). A score at or below ``lower`` is treated as
+            "somewhere at or below lower" and one at or above ``upper`` as
+            "somewhere at or above upper": each contributes the Beta's tail
+            probability rather than its density. A tail probability is at
+            most 1, so no row can reward the fit without limit, which is the
+            failure clipping has (below). None falls back to clipping.
+        performance_clip_eps: used only when ``censor`` is None: clip
+            performance into [eps, 1 - eps]. The Beta
             likelihood has no density at exactly 0 or 1, so this must be
             positive whenever the data touch either bound.
 
@@ -211,7 +307,11 @@ def build_bayesian_model(
     _, model_names, _, bench_names, model_idx, bench_idx = _index_data(df)
     if len(bench_names) < 2:
         raise ValueError("the fit needs at least two benchmarks")
-    performance = _prepare_performance(df, performance_clip_eps)
+    _validate_censor(censor)
+    if censor is None:
+        performance = _prepare_performance(df, performance_clip_eps)
+    else:
+        performance = _validated_performance(df)
 
     coords = {"model": model_names, "benchmark": bench_names}
     with pm.Model(coords=coords) as model:
@@ -257,12 +357,15 @@ def build_bayesian_model(
         eta = slope[bench_idx] * (capability[model_idx] - difficulty[bench_idx])
         mu = pm.math.clip(pm.math.sigmoid(eta), _MU_EPS, 1.0 - _MU_EPS)
         kappa_obs = kappa[bench_idx]
-        pm.Beta(
-            "obs",
-            alpha=mu * kappa_obs,
-            beta=(1.0 - mu) * kappa_obs,
-            observed=performance,
-        )
+        if censor is None:
+            pm.Beta(
+                "obs",
+                alpha=mu * kappa_obs,
+                beta=(1.0 - mu) * kappa_obs,
+                observed=performance,
+            )
+        else:
+            _censored_beta("obs", mu, kappa_obs, performance, censor)
     return model
 
 
@@ -321,10 +424,32 @@ def _anchor_transform(
     return eci_low - b * low, b
 
 
+def _healthy_chains(trace: az.InferenceData) -> az.InferenceData:
+    """The chains that are not stuck: a chain with more than
+    _MAX_CHAIN_DIVERGENCE of its draws divergent has been trapped during
+    tuning (typically with one benchmark's slope sent to a vertical step) and
+    would poison the covariance and the starting points taken from it. Keeps
+    every chain if fewer than two would be left."""
+    if "sample_stats" not in trace or "diverging" not in trace.sample_stats:
+        return trace
+    rate = trace.sample_stats["diverging"].mean("draw").to_numpy()
+    keep = np.flatnonzero(rate <= _MAX_CHAIN_DIVERGENCE)
+    if len(keep) < 2 or len(keep) == len(rate):
+        return trace
+    warnings.warn(
+        f"Dropping {len(rate) - len(keep)} stuck pilot chain(s) (divergence rate "
+        f"{', '.join(f'{r:.0%}' for r in rate if r > _MAX_CHAIN_DIVERGENCE)}) from "
+        "the dense mass matrix and starting points.",
+        stacklevel=4,
+    )
+    return trace.isel(chain=keep)
+
+
 def _thinned_draws(trace: az.InferenceData) -> dict:
     """_COV_DRAWS evenly spaced draws of each of _FREE_VARS, chains pooled, as
-    arrays of shape (n_draws,) or (n_draws, n_items)."""
-    posterior = trace.posterior
+    arrays of shape (n_draws,) or (n_draws, n_items). Stuck chains are left
+    out (see :func:`_healthy_chains`)."""
+    posterior = _healthy_chains(trace).posterior
     total = posterior.sizes["chain"] * posterior.sizes["draw"]
     keep = np.linspace(0, total - 1, min(_COV_DRAWS, total)).astype(int)
     return {
@@ -472,6 +597,7 @@ def fit_bayesian_eci(
     df: pd.DataFrame,
     priors: BayesianPriors = BayesianPriors(),
     performance_clip_eps: float = 1e-3,
+    censor: "tuple[float, float] | None" = DEFAULT_CENSOR,
     draws: "int | None" = None,
     tune: "int | None" = None,
     chains: int = 4,
@@ -497,7 +623,10 @@ def fit_bayesian_eci(
         df: DataFrame with columns model_id, benchmark_id, performance,
             benchmark, Model.
         priors: hyperpriors; see :class:`BayesianPriors`.
-        performance_clip_eps: clip performance into [eps, 1 - eps].
+        performance_clip_eps: clip performance into [eps, 1 - eps]; used
+            only when ``censor`` is None.
+        censor: (lower, upper) bounds outside which scores are censored; see
+            :func:`build_bayesian_model`. None clips instead.
         draws: posterior draws kept per chain. By default each stage starts
             small and adds draws until the fit passes the convergence checks
             (no divergences, bulk ESS at least 400 and r_hat at most 1.01):
@@ -569,7 +698,7 @@ def fit_bayesian_eci(
 
     sample_kwargs = dict(sampler_kwargs or {})
 
-    pymc_model = build_bayesian_model(df, priors, performance_clip_eps)
+    pymc_model = build_bayesian_model(df, priors, performance_clip_eps, censor)
     trace, started_from, attempts = _sample(
         pymc_model,
         draws=draws, tune=tune, chains=chains, target_accept=target_accept,
@@ -627,6 +756,7 @@ def fit_bayesian_eci(
             trace, df,
             max_draws=evaluation_max_draws,
             performance_clip_eps=performance_clip_eps,
+            censor=censor,
         )
 
     def summarise(values: np.ndarray, name: str) -> dict[str, np.ndarray]:

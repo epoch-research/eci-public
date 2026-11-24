@@ -157,6 +157,18 @@ approaches 0 or 1. `sigma_b` is bounded above by 0.5 as the results are scores i
 are; a high value could be either high run-to-run variance or a poor fit of the 
 ECI modelling assumptions.
 
+Scores near the bounds are **censored**: by default a score at or below 1%
+counts only as "at or below 1%", and one at or above 99% as "at or above 99%".
+Such a row contributes the Beta's tail probability, `P(y <= 0.01)` or
+`P(y >= 0.99)`, instead of its density. This replaces clipping. The Beta has no
+density at an exact 0 or 1, and clipping a 0 to a small `eps` hands the
+likelihood a density that grows without limit as `eps` shrinks, so the choice
+of `eps` moved the fit. A tail probability is at most 1, so no row can do that.
+Pass `censor=(lower, upper)` to move the bounds, or `censor=None` to go back
+to clipping at `performance_clip_eps`. The tail probabilities are computed by a
+log incomplete beta that stays finite far into the tails, where PyMC's own
+`pm.Censored` returns `-inf`.
+
 The priors are weakly informative:
 
 | Parameter | Prior | Notes |
@@ -250,6 +262,16 @@ to disk:
 | `forest` | Per benchmark: posterior mean and 90% interval of `sigma` and `difficulty` — the PDF's page 3 |
 | `qq` | Arrays for the PIT-uniform (in-sample and PSIS-LOO) and score QQ plots |
 
+
+Under censoring, the distributional checks (PIT, coverage, posterior predictive
+p-values, QQ) compare the scores as the likelihood saw them, with censored rows
+on their bound, against replicates censored the same way. A censored row's PIT
+is randomised over the predictive mass at its bound, which keeps it uniform
+under a correct model. RMSE and MAE are scored against the raw scores, and
+`rmse_uncensored` repeats RMSE over the rows strictly inside the bounds.
+`elpd_loo` mixes probabilities (censored rows) with densities, so it cannot be
+compared across fits with different bounds; compare `elpd_i` summed over the
+rows that every fit left uncensored instead.
 
 `evaluate=True` keeps the pointwise log likelihood and draws a replicated
 dataset per posterior draw, both of which are (draws × observations) arrays,

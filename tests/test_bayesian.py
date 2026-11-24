@@ -5,9 +5,11 @@ These run on synthetic data drawn from the model itself, so they are fast,
 offline, and have a known ground truth to check recovery against.
 """
 
+import arviz as az
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import stats
 from scipy.stats import spearmanr
 
 pytest.importorskip("pymc", reason="PyMC is required; reinstall with pip install -e .")
@@ -119,7 +121,20 @@ class TestModelConstruction:
         df = truth["df"].copy()
         df.loc[df.index[0], "performance"] = 0.0
         with pytest.raises(ValueError, match="performance_clip_eps"):
-            build_bayesian_model(df, performance_clip_eps=0.0)
+            build_bayesian_model(df, performance_clip_eps=0.0, censor=None)
+
+    def test_censoring_accepts_boundary_scores(self, truth):
+        """Censored, an exact 0 or 1 is just a censored row, with no clip."""
+        df = truth["df"].copy()
+        df.loc[df.index[0], "performance"] = 0.0
+        df.loc[df.index[1], "performance"] = 1.0
+        model = build_bayesian_model(df, performance_clip_eps=0.0)
+        assert np.isfinite(model.compile_logp()(model.initial_point()))
+
+    @pytest.mark.parametrize("censor", [(0.0, 0.9), (0.2, 0.1), (0.1, 1.0)])
+    def test_rejects_bad_censor_bounds(self, truth, censor):
+        with pytest.raises(ValueError, match="censor bounds"):
+            build_bayesian_model(truth["df"], censor=censor)
 
     def test_priors_are_customisable(self, truth):
         """A changed hyperprior reaches the model."""
@@ -182,6 +197,73 @@ class TestModelConstruction:
         df = truth["df"]
         with pytest.raises(ValueError, match="two benchmarks"):
             build_bayesian_model(df[df["benchmark_id"] == df["benchmark_id"].iloc[0]])
+
+
+class TestCensoredLikelihood:
+    """The censored Beta: tail probabilities outside the bounds, density inside."""
+
+    CENSOR = (0.05, 0.95)
+
+    @staticmethod
+    def _rows(mu, kappa, y):
+        """A model whose every row has the given curve value and concentration."""
+        return pd.DataFrame({
+            "model_id": [f"m{i}" for i in range(len(y))],
+            "benchmark_id": ["b0", "b1"] * (len(y) // 2),
+            "performance": y,
+            "benchmark": ["B0", "B1"] * (len(y) // 2),
+            "Model": [f"M{i}" for i in range(len(y))],
+        })
+
+    def _pointwise(self, mu, kappa, y):
+        """Each row's log likelihood at curve value ``mu`` and concentration
+        ``kappa``, by fixing the parameters through pm.do."""
+        df = self._rows(mu, kappa, y)
+        model = build_bayesian_model(df, censor=self.CENSOR)
+        sigma = 0.5 / np.sqrt(kappa + 1.0)
+        # capability - difficulty = logit(mu) with slope 1 on both benchmarks
+        fixed = pm.do(model, {
+            "capability": np.full(len(y), np.log(mu / (1 - mu))),
+            "difficulty": np.zeros(2), "log_slope": np.zeros(2),
+            "sigma": np.full(2, sigma),
+        })
+        return fixed.compile_fn(
+            fixed.logp(vars=fixed["obs"], sum=False)[0], inputs=[], point_fn=False
+        )()
+
+    @pytest.mark.parametrize("mu, kappa", [(0.3, 24.0), (0.5, 170.0), (0.9, 50.0)])
+    def test_matches_scipy(self, mu, kappa):
+        y = np.array([0.0, 0.03, 0.05, 0.4, 0.7, 0.95, 0.99, 1.0])
+        a, b = mu * kappa, (1 - mu) * kappa
+        expected = np.where(
+            y <= 0.05, stats.beta.logcdf(0.05, a, b),
+            np.where(y >= 0.95, stats.beta.logsf(0.95, a, b), stats.beta.logpdf(y, a, b)),
+        )
+        np.testing.assert_allclose(self._pointwise(mu, kappa, y), expected, rtol=1e-6)
+
+    def test_far_tails_stay_finite(self):
+        """PyMC's own log CDF underflows to -inf here (and its censored upper
+        tail already near -37 nats); NUTS cannot recover from either."""
+        y = np.array([0.0, 1.0])
+        for mu, kappa in [(0.5, 2000.0), (0.999, 5000.0), (0.001, 5000.0)]:
+            logp = self._pointwise(mu, kappa, y)
+            assert np.isfinite(logp).all()
+            a, b = mu * kappa, (1 - mu) * kappa
+            expected = [stats.beta.logcdf(0.05, a, b), stats.beta.logsf(0.95, a, b)]
+            for got, want in zip(logp, expected):
+                if np.isfinite(want):
+                    assert got == pytest.approx(want, abs=1e-3)
+                else:
+                    assert got < -700
+
+    def test_replicates_are_censored(self, truth):
+        """Posterior predictive draws pile up on the bounds, never past them."""
+        model = build_bayesian_model(truth["df"], censor=self.CENSOR)
+        # The flat difficulty prior cannot be sampled; fix it at zero.
+        n_bench = len(model.coords["benchmark"])
+        model = pm.do(model, {"difficulty": np.zeros(n_bench)})
+        y = pm.draw(model["obs"], draws=50, random_seed=0)
+        assert y.min() == 0.05 and y.max() == 0.95
 
 
 class TestIdentifyingConstraints:
@@ -322,6 +404,32 @@ class TestDenseSampling:
         with pytest.warns(UserWarning, match="falling back to a cold fit"):
             _, _, draws = fit_bayesian_eci(truth["df"], **SAMPLING)
         assert [a["stage"] for a in draws["attempts"]] == ["pilot", "cold"]
+
+    def test_stuck_pilot_chains_are_dropped(self):
+        """A pilot chain that diverged on most draws is left out of the dense
+        mass matrix and starting points; healthy traces pass through, and
+        fewer than two chains are never left."""
+        rng = np.random.default_rng(0)
+        diverging = np.zeros((3, 50), dtype=bool)
+        healthy = az.from_dict({
+            "posterior": {"x": rng.normal(size=(3, 50))},
+            "sample_stats": {"diverging": diverging},
+        })
+        assert bayesian._healthy_chains(healthy) is healthy
+        diverging[0] = True
+        stuck = az.from_dict({
+            "posterior": {"x": rng.normal(size=(3, 50))},
+            "sample_stats": {"diverging": diverging},
+        })
+        with pytest.warns(UserWarning, match="stuck pilot chain"):
+            kept = bayesian._healthy_chains(stuck)
+        assert kept.posterior.sizes["chain"] == 2
+        diverging[1] = True
+        two_stuck = az.from_dict({
+            "posterior": {"x": rng.normal(size=(3, 50))},
+            "sample_stats": {"diverging": diverging},
+        })
+        assert bayesian._healthy_chains(two_stuck).posterior.sizes["chain"] == 3
 
     def test_cold_fit_is_still_available(self, truth):
         _, _, draws = fit_bayesian_eci(truth["df"], dense_mass_matrix=False, **SAMPLING)

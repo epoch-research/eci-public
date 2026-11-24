@@ -14,8 +14,9 @@ pytest.importorskip("pymc", reason="PyMC is required; reinstall with pip install
 
 from eci.bayesian import fit_bayesian_eci  # noqa: E402
 from eci.evaluation import (  # noqa: E402
-    PPC_STATISTICS,
+    DEFAULT_CENSOR,
     evaluate_fit,
+    ppc_statistics,
     save_evaluation,
     summarise_evaluation,
 )
@@ -50,6 +51,32 @@ class TestEvaluationWiring:
         _, _, draws = fit_bayesian_eci(truth["df"], **SAMPLING)
         with pytest.raises(ValueError, match="log_likelihood"):
             evaluate_fit(draws["trace"], truth["df"])
+
+
+class TestCensoredScoring:
+    def test_censored_rows_are_counted(self, evaluated):
+        results, df = evaluated
+        metrics = results["metrics"].set_index("metric")["value"]
+        y = df["performance"]
+        assert metrics["n_obs_censored_low"] == (y <= DEFAULT_CENSOR[0]).sum() > 0
+        assert metrics["n_obs_censored_high"] == (y >= DEFAULT_CENSOR[1]).sum() > 0
+        assert "rmse_uncensored" in metrics
+
+    def test_censored_pit_is_randomised_within_the_bound_mass(self, evaluated):
+        """A lower-censored row's PIT spreads over (0, P(y_rep at bound)), not
+        piled at the top of it; together censored rows look uniform."""
+        results, _ = evaluated
+        pit = results["pit"]
+        low = pit[pit["performance"] <= DEFAULT_CENSOR[0]]["pit"]
+        high = pit[pit["performance"] >= DEFAULT_CENSOR[1]]["pit"]
+        assert low.nunique() == len(low) and high.nunique() == len(high)
+        assert low.mean() < 0.5 < high.mean()
+
+    def test_clipped_fit_still_evaluates(self, truth):
+        _, _, draws = fit_bayesian_eci(truth["df"], censor=None, evaluate=True, **SAMPLING)
+        metrics = draws["evaluation"]["metrics"].set_index("metric")
+        assert "n_obs_clipped" in metrics.index
+        assert "ppp_frac_below_0.05" in metrics.index
 
 
 class TestSamplerDiagnostics:
@@ -158,8 +185,9 @@ class TestPosteriorPredictiveChecks:
     def test_every_statistic_is_checked_for_every_benchmark(self, evaluated):
         results, _ = evaluated
         ppc = results["ppc"]
-        assert set(ppc["statistic"]) == set(PPC_STATISTICS)
-        assert len(ppc) == (N_BENCHMARKS + 1) * len(PPC_STATISTICS)
+        statistics = ppc_statistics(DEFAULT_CENSOR)
+        assert set(ppc["statistic"]) == set(statistics)
+        assert len(ppc) == (N_BENCHMARKS + 1) * len(statistics)
         assert ppc["ppp"].between(0, 1).all()
 
     def test_spread_is_reproduced_when_the_model_is_right(self, evaluated):
