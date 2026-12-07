@@ -157,10 +157,10 @@ approaches 0 or 1. `sigma_b` is bounded above by 0.5 as the results are scores i
 are; a high value could be either high run-to-run variance or a poor fit of the 
 ECI modelling assumptions.
 
-Scores near the bounds are **censored**: by default a score at or below 1%
-counts only as "at or below 1%", and one at or above 99% as "at or above 99%".
-Such a row contributes the Beta's tail probability, `P(y <= 0.01)` or
-`P(y >= 0.99)`, instead of its density. This replaces clipping. The Beta has no
+Scores near the bounds are **censored**: by default a score at or below 5%
+counts only as "at or below 5%", and one at or above 95% as "at or above 95%".
+Such a row contributes the Beta's tail probability, `P(y <= 0.05)` or
+`P(y >= 0.95)`, instead of its density. This replaces clipping. The Beta has no
 density at an exact 0 or 1, and clipping a 0 to a small `eps` hands the
 likelihood a density that grows without limit as `eps` shrinks, so the choice
 of `eps` moved the fit. A tail probability is at most 1, so no row can do that.

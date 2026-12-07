@@ -2,7 +2,7 @@
 Bayesian fitting for the Epoch Capabilities Index (ECI).
 
 Implements the IRT curve as the mean of a per-observation Beta
-likelihood sampled by MCMC, censored by default below 1% and above 99%.
+likelihood sampled by MCMC, censored by default below 5% and above 95%.
 See the README's "Bayesian fit" section for the model, the priors, and how
 results are mapped onto the ECI scale.
 

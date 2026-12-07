@@ -48,7 +48,7 @@ REPORTED_VARS = (
 
 # Scores at or below the first bound, or at or above the second, are
 # censored by default.
-DEFAULT_CENSOR = (0.01, 0.99)
+DEFAULT_CENSOR = (0.05, 0.95)
 
 # Seed for the randomised PIT of tied (censored) observations, so a report
 # is reproducible.
