@@ -214,7 +214,7 @@ def _normalize_scores(scores: pd.DataFrame, metadata: pd.DataFrame) -> pd.DataFr
 def filter_mid_range_models(
     scores: pd.DataFrame,
     min_benchmarks: int,
-    score_range: tuple[float, float] = (0.1, 0.9),
+    score_range: tuple[float, float] = (0.05, 0.95),
     model_col: str = "model",
 ) -> pd.DataFrame:
     """Keep the models with at least ``min_benchmarks`` distinct benchmarks
@@ -238,7 +238,7 @@ def prepare_benchmark_data(
     cache_dir: Optional[Path] = None,
     min_benchmarks_per_model: int = 4,
     min_mid_range_benchmarks_per_model: int = 4,
-    mid_range: tuple[float, float] = (0.1, 0.9),
+    mid_range: tuple[float, float] = (0.05, 0.95),
     min_date: str = "2023-01-01",
     include_benchmarks: Optional[set[str]] = None,
     exclude_benchmarks: Optional[set[str]] = None,
