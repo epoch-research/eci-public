@@ -28,7 +28,13 @@ from .dataloader import (
     load_model_metadata,
     prepare_benchmark_data,
 )
-from .evaluation import evaluate_fit, save_evaluation, summarise_evaluation
+from .evaluation import (
+    compare_predictive_scores,
+    evaluate_fit,
+    predictive_scores,
+    save_evaluation,
+    summarise_evaluation,
+)
 from .frequentist import fit_eci_model
 
 __all__ = [
@@ -38,12 +44,14 @@ __all__ = [
     "DEFAULT_ANCHOR_MODEL_LOW",
     "BayesianPriors",
     "build_bayesian_model",
+    "compare_predictive_scores",
     "download_benchmark_data",
     "evaluate_fit",
     "fit_bayesian_eci",
     "fit_eci_model",
     "load_benchmark_metadata",
     "load_model_metadata",
+    "predictive_scores",
     "prepare_benchmark_data",
     "save_evaluation",
     "summarise_evaluation",

@@ -36,7 +36,14 @@ import pytensor.tensor as pt
 from pymc.distributions.transforms import ZeroSumTransform
 from pymc.step_methods.hmc.quadpotential import QuadPotentialFull
 
-from .evaluation import DEFAULT_CENSOR, evaluate_fit
+from .evaluation import (
+    _MAX_TAIL_RATIO,
+    _MU_EPS,
+    _TAIL_SWITCH,
+    _validate_censor,
+    DEFAULT_CENSOR,
+    evaluate_fit,
+)
 
 # The anchor model names are matched against the "Model" column of the fit
 # input, i.e. the Airtable "Model aggregation" names. Renaming an aggregation
@@ -48,19 +55,6 @@ DEFAULT_ANCHOR_MODEL_HIGH = "GPT-5"
 DEFAULT_ANCHOR_ECI_HIGH = 150.0
 
 _MIN_ANCHOR_SPREAD = 1e-12
-
-# Keeps the Beta parameters away from 0 when the curve saturates.
-_MU_EPS = 1e-6
-
-# Below this log probability the censored tails switch from log(betainc) to
-# its asymptotic form. log(betainc) underflows to -inf (with NaN gradients)
-# near -700; well above that, the asymptotic form is already exact to far
-# below a nat.
-_TAIL_SWITCH = -300.0
-# The asymptotic form is used only where its series ratio is below this; at
-# 0.9 the geometric correction is off by at most log(10) nats, against a log
-# probability below _TAIL_SWITCH.
-_MAX_TAIL_RATIO = 0.9
 
 # The Beta's SD at mu = 0.5 is 1 / (2 sqrt(kappa + 1)), which reaches 0.5 only
 # as kappa -> 0, so the per-benchmark SD must stay below it.
@@ -174,14 +168,6 @@ def _index_data(df: pd.DataFrame):
         np.array([model_to_idx[m] for m in df["model_id"]]),
         np.array([bench_to_idx[b] for b in df["benchmark_id"]]),
     )
-
-
-def _validate_censor(censor: "tuple[float, float] | None") -> None:
-    if censor is None:
-        return
-    lower, upper = censor
-    if not 0.0 < lower < upper < 1.0:
-        raise ValueError(f"censor bounds must satisfy 0 < lower < upper < 1, got {censor}")
 
 
 def _validated_performance(df: pd.DataFrame) -> np.ndarray:
