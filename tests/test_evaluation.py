@@ -96,12 +96,6 @@ class TestCensoredScoring:
             assert abs(overall[f"censored_{side}_z_loo"]) < 3
             assert overall[f"censored_{side}_expected_loo"] > 0
 
-    def test_clipped_fit_still_evaluates(self, truth):
-        _, _, draws = fit_bayesian_eci(truth["df"], censor=None, evaluate=True, **SAMPLING)
-        metrics = draws["evaluation"]["metrics"].set_index("metric")
-        assert "n_obs_clipped" in metrics.index
-        assert "ppp_frac_below_0.05" in metrics.index
-
 
 class TestSamplerDiagnostics:
     def test_summary_is_one_row_with_the_headline_numbers(self, evaluated):
@@ -377,8 +371,3 @@ class TestPredictiveScores:
         wider = predictive_scores(thinned, df, (0.2, 0.8), weights)
         with pytest.raises(ValueError, match="bounds"):
             compare_predictive_scores({"loo": loo, "wider": wider}, reference="loo")
-
-    def test_scores_need_bounds(self, fitted):
-        draws, df = fitted
-        with pytest.raises(ValueError):
-            predictive_scores(draws["trace"], df, None)

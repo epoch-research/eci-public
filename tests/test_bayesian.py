@@ -27,8 +27,8 @@ ANCHOR_LOW, ANCHOR_HIGH = "Claude 3.5 Sonnet", "GPT-5"
 N_MODELS, N_BENCHMARKS = 40, 30
 # Spread of the true capabilities and difficulties. Wider spreads put many
 # models far from a benchmark's difficulty, where the Beta draws land at 0 or
-# 1 and get clipped: at 3, a quarter of the scores are, against 3.5% in the
-# real data, and the clipping distorts the noise the fit can recover.
+# 1: at 3, a quarter of the scores do, against 3.5% in the real data, which
+# distorts the noise the fit can recover.
 SPREAD = 1.5
 
 # Small but enough to mix on data this size; the fit takes a few seconds.
@@ -114,20 +114,12 @@ class TestModelConstruction:
         with pytest.raises(ValueError, match=r"\[0, 1\]"):
             build_bayesian_model(df)
 
-    def test_rejects_boundary_scores_without_clipping(self, truth):
-        """The Beta has no density at 0 or 1, so clipping cannot be switched
-        off when the data touch either bound."""
-        df = truth["df"].copy()
-        df.loc[df.index[0], "performance"] = 0.0
-        with pytest.raises(ValueError, match="performance_clip_eps"):
-            build_bayesian_model(df, performance_clip_eps=0.0, censor=None)
-
     def test_censoring_accepts_boundary_scores(self, truth):
-        """Censored, an exact 0 or 1 is just a censored row, with no clip."""
+        """An exact 0 or 1 is just a censored row."""
         df = truth["df"].copy()
         df.loc[df.index[0], "performance"] = 0.0
         df.loc[df.index[1], "performance"] = 1.0
-        model = build_bayesian_model(df, performance_clip_eps=0.0)
+        model = build_bayesian_model(df)
         assert np.isfinite(model.compile_logp()(model.initial_point()))
 
     @pytest.mark.parametrize("censor", [(0.0, 0.9), (0.2, 0.1), (0.1, 1.0)])

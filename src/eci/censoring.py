@@ -22,9 +22,7 @@ TAIL_SWITCH = -300.0
 MAX_TAIL_RATIO = 0.9
 
 
-def validate_censor(censor: "tuple[float, float] | None") -> None:
-    if censor is None:
-        return
+def validate_censor(censor: tuple[float, float]) -> None:
     lower, upper = censor
     if not 0.0 < lower < upper < 1.0:
         raise ValueError(f"censor bounds must satisfy 0 < lower < upper < 1, got {censor}")

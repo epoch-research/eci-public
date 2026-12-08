@@ -204,25 +204,10 @@ def _censored_beta(name: str, mu, kappa, performance: np.ndarray, censor: tuple[
     return pm.CustomDist(name, mu, kappa, logp=logp, random=random, observed=observed)
 
 
-def _prepare_performance(df: pd.DataFrame, performance_clip_eps: float) -> np.ndarray:
-    """Validate the observed scores and clip them into the Beta's open support."""
-    performance = _validated_performance(df)
-    at_boundary = ((performance <= 0) | (performance >= 1)).sum()
-    if performance_clip_eps <= 0:
-        if at_boundary:
-            raise ValueError(
-                f"{at_boundary} scores sit at exactly 0 or 1, where the Beta "
-                "likelihood has no density; performance_clip_eps must be > 0"
-            )
-        return performance
-    return np.clip(performance, performance_clip_eps, 1.0 - performance_clip_eps)
-
-
 def build_bayesian_model(
     df: pd.DataFrame,
     priors: BayesianPriors = BayesianPriors(),
-    performance_clip_eps: float = 1e-3,
-    censor: "tuple[float, float] | None" = DEFAULT_CENSOR,
+    censor: tuple[float, float] = DEFAULT_CENSOR,
 ) -> pm.Model:
     """
     Build the PyMC model, ready to sample from or inspect.
@@ -231,20 +216,9 @@ def build_bayesian_model(
         df: DataFrame with columns model_id, benchmark_id, performance,
             benchmark, Model.
         priors: hyperpriors; see :class:`BayesianPriors`.
-        performance_clip_eps: used only when ``censor`` is None: clip
-            performance into [eps, 1 - eps]. The Beta
-            likelihood has no density at exactly 0 or 1, so this must be
-            positive whenever the data touch either bound.
-
-            It is not a free numerical tolerance. Most boundary rows fit a
-            shape parameter mu*kappa < 1, where the Beta density *diverges*
-            as the value goes to 0 - so shrinking eps hands the likelihood an
-            unbounded reward for pushing those rows' mu down, and the model
-            pays for it by lowering the capability of the models involved and
-            raising the sigma of the benchmarks carrying the zeros.
         censor: (lower, upper). Scores at or below ``lower`` or at or above
             ``upper`` contribute the Beta's tail probability instead of its
-            density. None clips instead.
+            density.
 
     Returns:
         A ``pm.Model`` whose coordinates are the model and benchmark *names*
@@ -254,10 +228,7 @@ def build_bayesian_model(
     if len(bench_names) < 2:
         raise ValueError("the fit needs at least two benchmarks")
     validate_censor(censor)
-    if censor is None:
-        performance = _prepare_performance(df, performance_clip_eps)
-    else:
-        performance = _validated_performance(df)
+    performance = _validated_performance(df)
 
     coords = {"model": model_names, "benchmark": bench_names}
     with pm.Model(coords=coords) as model:
@@ -303,15 +274,7 @@ def build_bayesian_model(
         eta = slope[bench_idx] * (capability[model_idx] - difficulty[bench_idx])
         mu = pm.math.clip(pm.math.sigmoid(eta), MU_EPS, 1.0 - MU_EPS)
         kappa_obs = kappa[bench_idx]
-        if censor is None:
-            pm.Beta(
-                "obs",
-                alpha=mu * kappa_obs,
-                beta=(1.0 - mu) * kappa_obs,
-                observed=performance,
-            )
-        else:
-            _censored_beta("obs", mu, kappa_obs, performance, censor)
+        _censored_beta("obs", mu, kappa_obs, performance, censor)
     return model
 
 
@@ -520,7 +483,6 @@ def _sample(
 def fit_bayesian_eci(
     df: pd.DataFrame,
     priors: BayesianPriors = BayesianPriors(),
-    performance_clip_eps: float = 1e-3,
     draws: "int | None" = None,
     tune: "int | None" = None,
     chains: int = 4,
@@ -537,7 +499,7 @@ def fit_bayesian_eci(
     evaluation_max_draws: int = 2000,
     progressbar: bool = True,
     sampler_kwargs: "dict | None" = None,
-    censor: "tuple[float, float] | None" = DEFAULT_CENSOR,
+    censor: tuple[float, float] = DEFAULT_CENSOR,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """
     Fit the Bayesian IRT model and return ECI-scale scores with credible
@@ -547,8 +509,6 @@ def fit_bayesian_eci(
         df: DataFrame with columns model_id, benchmark_id, performance,
             benchmark, Model.
         priors: hyperpriors; see :class:`BayesianPriors`.
-        performance_clip_eps: clip performance into [eps, 1 - eps]; used
-            only when ``censor`` is None.
         draws: posterior draws kept per chain. By default each stage starts
             small and adds draws until the fit passes the convergence checks
             (no divergences, bulk ESS at least 400 and r_hat at most 1.01):
@@ -586,7 +546,7 @@ def fit_bayesian_eci(
         progressbar: show the sampling progress bar.
         sampler_kwargs: extra keyword arguments forwarded to ``pm.sample``.
         censor: (lower, upper) bounds outside which scores are censored; see
-            :func:`build_bayesian_model`. None clips instead.
+            :func:`build_bayesian_model`.
 
     Returns:
         (eci_df, edi_df, draws), everything on the ECI scale:
@@ -622,7 +582,7 @@ def fit_bayesian_eci(
 
     sample_kwargs = dict(sampler_kwargs or {})
 
-    pymc_model = build_bayesian_model(df, priors, performance_clip_eps, censor=censor)
+    pymc_model = build_bayesian_model(df, priors, censor)
     trace, started_from, attempts = _sample(
         pymc_model,
         draws=draws, tune=tune, chains=chains, target_accept=target_accept,
@@ -679,7 +639,6 @@ def fit_bayesian_eci(
         draws_out["evaluation"] = evaluate_fit(
             trace, df,
             max_draws=evaluation_max_draws,
-            performance_clip_eps=performance_clip_eps,
             censor=censor,
         )
 

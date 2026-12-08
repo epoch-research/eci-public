@@ -159,10 +159,8 @@ ECI modelling assumptions.
 
 Scores at or below 5% or at or above 95% are **censored** by default. For
 these the likelihood uses only the fact that the score is beyond the bound,
-through the Beta's tail probability `P(y <= 0.05)` or `P(y >= 0.95)`. Clipping
-these scores to a small `eps` made the fit depend on the choice of `eps`.
-Pass `censor=(lower, upper)` to change the bounds, or `censor=None` to clip at
-`performance_clip_eps` instead.
+through the Beta's tail probability `P(y <= 0.05)` or `P(y >= 0.95)`. Pass
+`censor=(lower, upper)` to change the bounds.
 
 The priors are weakly informative:
 
@@ -272,12 +270,12 @@ censored:
 from eci.evaluation import compare_predictive_scores, loo_diagnostics, predictive_scores
 
 # One trace (draws["trace"]) per fit of the same df, each fitted with evaluate=True.
-traces = {"censored": censored_draws["trace"], "clipped": clipped_draws["trace"]}
+traces = {"5%": draws_5["trace"], "1%": draws_1["trace"]}
 scores = {}
 for label, trace in traces.items():
     _, _, weights = loo_diagnostics(trace, df)
     scores[label] = predictive_scores(trace, df, censor=(0.05, 0.95), loo_weights=weights)
-print(compare_predictive_scores(scores, reference="clipped"))
+print(compare_predictive_scores(scores, reference="5%"))
 ```
 
 The table gives each fit's summed log score and mean CRPS, and their
