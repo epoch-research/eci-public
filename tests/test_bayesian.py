@@ -5,7 +5,6 @@ These run on synthetic data drawn from the model itself, so they are fast,
 offline, and have a known ground truth to check recovery against.
 """
 
-import arviz as az
 import numpy as np
 import pandas as pd
 import pytest
@@ -404,32 +403,6 @@ class TestDenseSampling:
         with pytest.warns(UserWarning, match="falling back to a cold fit"):
             _, _, draws = fit_bayesian_eci(truth["df"], **SAMPLING)
         assert [a["stage"] for a in draws["attempts"]] == ["pilot", "cold"]
-
-    def test_stuck_pilot_chains_are_dropped(self):
-        """A pilot chain that diverged on most draws is left out of the dense
-        mass matrix and starting points; healthy traces pass through, and
-        fewer than two chains are never left."""
-        rng = np.random.default_rng(0)
-        diverging = np.zeros((3, 50), dtype=bool)
-        healthy = az.from_dict({
-            "posterior": {"x": rng.normal(size=(3, 50))},
-            "sample_stats": {"diverging": diverging},
-        })
-        assert bayesian._healthy_chains(healthy) is healthy
-        diverging[0] = True
-        stuck = az.from_dict({
-            "posterior": {"x": rng.normal(size=(3, 50))},
-            "sample_stats": {"diverging": diverging},
-        })
-        with pytest.warns(UserWarning, match="stuck pilot chain"):
-            kept = bayesian._healthy_chains(stuck)
-        assert kept.posterior.sizes["chain"] == 2
-        diverging[1] = True
-        two_stuck = az.from_dict({
-            "posterior": {"x": rng.normal(size=(3, 50))},
-            "sample_stats": {"diverging": diverging},
-        })
-        assert bayesian._healthy_chains(two_stuck).posterior.sizes["chain"] == 3
 
     def test_cold_fit_is_still_available(self, truth):
         _, _, draws = fit_bayesian_eci(truth["df"], dense_mass_matrix=False, **SAMPLING)

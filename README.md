@@ -157,14 +157,12 @@ approaches 0 or 1. `sigma_b` is bounded above by 0.5 as the results are scores i
 are; a high value could be either high run-to-run variance or a poor fit of the 
 ECI modelling assumptions.
 
-Scores near the bounds are **censored**: by default a score at or below 5%
-counts only as "at or below 5%", and one at or above 95% as "at or above 95%".
-These scores contribute to the Beta's tail probability, `P(y <= 0.05)` or
-`P(y >= 0.95)`, instead of its density.
-Pass `censor=(lower, upper)` to move the bounds, or `censor=None` to use 
-clipping at `performance_clip_eps`. The tail probabilities are computed by a
-log incomplete beta that stays finite far into the tails, where PyMC's own
-`pm.Censored` returns `-inf`.
+Scores at or below 5% or at or above 95% are **censored** by default. For
+these the likelihood uses only the fact that the score is beyond the bound,
+through the Beta's tail probability `P(y <= 0.05)` or `P(y >= 0.95)`. Clipping
+these scores to a small `eps` made the fit depend on the choice of `eps`.
+Pass `censor=(lower, upper)` to change the bounds, or `censor=None` to clip at
+`performance_clip_eps` instead.
 
 The priors are weakly informative:
 
@@ -259,42 +257,31 @@ to disk:
 | `forest` | Per benchmark: posterior mean and 90% interval of `sigma` and `difficulty` — the PDF's page 3 |
 | `qq` | Arrays for the PIT-uniform (in-sample and PSIS-LOO) and score QQ plots |
 
-
-Under censoring, calibration is checked in two parts, with nothing
-randomised. The PIT, coverage and KS test cover the rows strictly inside the
-bounds (`n_pit`), each scored against the predictive conditioned on landing
-inside, which is uniform under a correct model. The censored rows are checked
-by count: `censored_low_expected` and `censored_low_z` compare how many rows
-the model expected at or below the lower bound with how many are there
-(likewise `high`); |z| above about 2 is a flag. The posterior predictive
-p-values and the score QQ compare the scores as the likelihood saw them,
-censored rows on their bound, with replicates censored the same way. RMSE and
-MAE are scored against the raw scores, and `rmse_uncensored` repeats RMSE
-over the rows strictly inside the bounds. `crps` / `crps_loo` is the
-continuous ranked probability score of the predictive on the fit's own
-scale.
+Under censoring, the PIT, coverage and KS test cover only the rows strictly
+inside the bounds (`n_pit`). The censored rows are checked by count:
+`censored_low_z` and `censored_high_z` compare the number of rows on each
+bound with the number the model expects, and |z| above about 2 is a flag.
+RMSE and MAE are scored against the raw scores.
 
 `elpd_loo` mixes probabilities (censored rows) with densities, so it cannot be
-compared across fits with different bounds. To compare fits, score each one's
-leave-one-out predictive on one common censored scale, no narrower than the
-widest bounds among them, and compare the paired differences:
+compared across fits with different bounds. To compare fits, score each with
+the same bounds, chosen so they censor every score that any of the fits
+censored:
 
 ```python
-from eci import compare_predictive_scores, predictive_scores
-from eci.evaluation import loo_diagnostics
+from eci.evaluation import compare_predictive_scores, loo_diagnostics, predictive_scores
 
+# One trace (draws["trace"]) per fit of the same df, each fitted with evaluate=True.
+traces = {"censored": censored_draws["trace"], "clipped": clipped_draws["trace"]}
 scores = {}
-for label, trace in traces.items():  # fitted with evaluate=True
+for label, trace in traces.items():
     _, _, weights = loo_diagnostics(trace, df)
     scores[label] = predictive_scores(trace, df, censor=(0.05, 0.95), loo_weights=weights)
-print(compare_predictive_scores(scores, reference="clip"))
+print(compare_predictive_scores(scores, reference="clipped"))
 ```
 
-Each row gets the log score (log P(y <= lower), log P(y >= upper), or the log
-density) and the CRPS on that scale; the table sums the log scores, averages
-the CRPS, and gives each difference from the reference with its standard
-error. Scored on its own censoring, a fit's summed log score is its
-`elpd_loo`.
+The table gives each fit's summed log score and mean CRPS, and their
+differences from the reference with standard errors.
 
 `evaluate=True` keeps the pointwise log likelihood and draws a replicated
 dataset per posterior draw, both of which are (draws × observations) arrays,

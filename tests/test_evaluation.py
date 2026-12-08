@@ -14,11 +14,10 @@ from scipy import stats
 
 pytest.importorskip("pymc", reason="PyMC is required; reinstall with pip install -e .")
 
-from eci.bayesian import _log_beta_lower_tail, fit_bayesian_eci  # noqa: E402
+from eci.bayesian import fit_bayesian_eci  # noqa: E402
+from eci.censoring import DEFAULT_CENSOR, log_beta_cdf, log_beta_lower_tail  # noqa: E402
 from eci.evaluation import (  # noqa: E402
-    DEFAULT_CENSOR,
     _crps,
-    _log_beta_cdf,
     _thin,
     compare_predictive_scores,
     evaluate_fit,
@@ -215,6 +214,10 @@ class TestPosteriorPredictiveChecks:
         assert len(ppc) == (N_BENCHMARKS + 1) * len(statistics)
         assert ppc["ppp"].between(0, 1).all()
 
+    def test_tail_shares_are_kept_while_the_bounds_leave_them_visible(self):
+        assert "frac_below_0.05" not in ppc_statistics(DEFAULT_CENSOR)
+        assert {"frac_below_0.05", "frac_above_0.95"} <= set(ppc_statistics((0.01, 0.99)))
+
     def test_spread_is_reproduced_when_the_model_is_right(self, evaluated):
         """The data are Beta draws around the curve, so each benchmark's
         spread should be reproduced. Checked per benchmark: pooled across
@@ -318,7 +321,7 @@ class TestPredictiveScores:
     def test_log_beta_cdf_matches_scipy_and_stays_finite(self):
         a = np.array([[2.0, 50.0, 400.0]])
         b = np.array([[3.0, 5.0, 2.0]])
-        ours = _log_beta_cdf(0.05, a, b)
+        ours = log_beta_cdf(0.05, a, b)
         assert np.isfinite(ours).all()
         exact = stats.beta.logcdf(0.05, a, b)
         finite = np.isfinite(exact) & (exact > -300)
@@ -328,8 +331,8 @@ class TestPredictiveScores:
         """The scores and the fit's own censored tail must agree, deep tail included."""
         a = np.array([[0.5, 20.0, 300.0, 900.0]])
         b = np.array([[4.0, 20.0, 10.0, 1.0]])
-        fit_side = _log_beta_lower_tail(0.05, pt.as_tensor(a), pt.as_tensor(b)).eval()
-        np.testing.assert_allclose(_log_beta_cdf(0.05, a, b), fit_side, rtol=1e-9)
+        fit_side = log_beta_lower_tail(0.05, pt.as_tensor(a), pt.as_tensor(b)).eval()
+        np.testing.assert_allclose(log_beta_cdf(0.05, a, b), fit_side, rtol=1e-9)
 
     def test_crps_matches_the_pairwise_definition(self):
         rng = np.random.default_rng(1)
@@ -371,6 +374,9 @@ class TestPredictiveScores:
         assert table.loc["in", "log_score_diff_se"] > 0
         with pytest.raises(ValueError, match="same rows"):
             compare_predictive_scores({"loo": loo, "short": loo.iloc[1:]}, reference="loo")
+        wider = predictive_scores(thinned, df, (0.2, 0.8), weights)
+        with pytest.raises(ValueError, match="bounds"):
+            compare_predictive_scores({"loo": loo, "wider": wider}, reference="loo")
 
     def test_scores_need_bounds(self, fitted):
         draws, df = fitted
