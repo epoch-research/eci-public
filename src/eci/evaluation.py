@@ -32,7 +32,38 @@ from matplotlib import ticker
 from matplotlib.backends.backend_pdf import PdfPages
 from scipy import special, stats
 
-from .censoring import DEFAULT_CENSOR, MU_EPS, log_beta_cdf, validate_censor
+# Default censoring bounds (lower, upper).
+DEFAULT_CENSOR = (0.05, 0.95)
+
+# Keeps the Beta parameters away from 0 when the curve saturates.
+MU_EPS = 1e-6
+
+# log(betainc) underflows to -inf, with NaN gradients, near -700. Below this
+# log probability the tails use the asymptotic form instead.
+TAIL_SWITCH = -300.0
+# The asymptotic form is only used when its series ratio is below this, which
+# keeps its error under log(10) nats.
+MAX_TAIL_RATIO = 0.9
+
+
+def validate_censor(censor: tuple[float, float]) -> None:
+    lower, upper = censor
+    if not 0.0 < lower < upper < 1.0:
+        raise ValueError(f"censor bounds must satisfy 0 < lower < upper < 1, got {censor}")
+
+
+def log_beta_cdf(x: float, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """The NumPy twin of :func:`eci.bayesian.log_beta_lower_tail`."""
+    with np.errstate(divide="ignore"):
+        direct = np.log(special.betainc(a, b, x))
+    ratio = x * (a + b) / (a + 1.0)
+    asymptotic = (
+        a * np.log(x) + b * np.log1p(-x) - np.log(a) - special.betaln(a, b)
+        - np.log1p(-np.minimum(ratio, MAX_TAIL_RATIO))
+    )
+    far = (asymptotic < TAIL_SWITCH) & (ratio < MAX_TAIL_RATIO)
+    return np.where(far, asymptotic, direct)
+
 
 # Parameters the diagnostics summarise. kappa and log_slope are left out:
 # each is a one-to-one transform of a parameter already listed (sigma, slope),

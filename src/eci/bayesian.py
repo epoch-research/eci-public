@@ -36,8 +36,14 @@ import pytensor.tensor as pt
 from pymc.distributions.transforms import ZeroSumTransform
 from pymc.step_methods.hmc.quadpotential import QuadPotentialFull
 
-from .censoring import DEFAULT_CENSOR, MU_EPS, log_beta_lower_tail, validate_censor
-from .evaluation import evaluate_fit
+from .evaluation import (
+    DEFAULT_CENSOR,
+    MAX_TAIL_RATIO,
+    MU_EPS,
+    TAIL_SWITCH,
+    evaluate_fit,
+    validate_censor,
+)
 
 # The anchor model names are matched against the "Model" column of the fit
 # input, i.e. the Airtable "Model aggregation" names. Renaming an aggregation
@@ -168,6 +174,33 @@ def _validated_performance(df: pd.DataFrame) -> np.ndarray:
     if (performance < 0).any() or (performance > 1).any():
         raise ValueError("Performance scores must be in [0, 1] range")
     return performance
+
+
+def log_beta_lower_tail(x: float, a, b):
+    """log P(Y <= x) for Y ~ Beta(a, b), elementwise. Stays finite far into
+    the tail.
+
+    PyMC's log CDF is log(betainc), which underflows to -inf near -700 with
+    a NaN gradient, and NUTS cannot recover from that. Below TAIL_SWITCH this
+    uses the series
+    I_x(a, b) = x^a (1 - x)^b / (a B(a, b)) * 2F1(a + b, 1; a + 1; x),
+    with the 2F1 factor approximated by a geometric sum of ratio
+    r = x (a + b) / (a + 1). The error is at most log(10) nats for r below
+    MAX_TAIL_RATIO. The unused branch is given a = b = 1 so its NaN gradient
+    does not pass through the switch.
+    """
+    log_beta = pt.gammaln(a) + pt.gammaln(b) - pt.gammaln(a + b)
+    ratio = x * (a + b) / (a + 1.0)
+    asymptotic = (
+        a * np.log(x) + b * np.log1p(-x) - pt.log(a) - log_beta
+        - pt.log1p(-pt.minimum(ratio, MAX_TAIL_RATIO))
+    )
+    # The series needs ratio < 1. A large b with a small a can give a very
+    # negative leading term when the probability is near 1; the direct form
+    # handles that case.
+    far = (asymptotic < TAIL_SWITCH) & (ratio < MAX_TAIL_RATIO)
+    direct = pt.log(pt.betainc(pt.switch(far, 1.0, a), pt.switch(far, 1.0, b), x))
+    return pt.switch(far, asymptotic, direct)
 
 
 def _censored_beta(name: str, mu, kappa, performance: np.ndarray, censor: tuple[float, float]):

@@ -14,13 +14,14 @@ from scipy import stats
 
 pytest.importorskip("pymc", reason="PyMC is required; reinstall with pip install -e .")
 
-from eci.bayesian import fit_bayesian_eci  # noqa: E402
-from eci.censoring import DEFAULT_CENSOR, log_beta_cdf, log_beta_lower_tail  # noqa: E402
+from eci.bayesian import fit_bayesian_eci, log_beta_lower_tail  # noqa: E402
 from eci.evaluation import (  # noqa: E402
+    DEFAULT_CENSOR,
     _crps,
     _thin,
     compare_predictive_scores,
     evaluate_fit,
+    log_beta_cdf,
     loo_diagnostics,
     ppc_statistics,
     predictive_scores,
