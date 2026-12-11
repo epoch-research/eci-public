@@ -96,7 +96,7 @@ PPC_STATISTICS = {
 def ppc_statistics(censor: tuple[float, float]) -> dict:
     """Posterior predictive test statistics for a fit censored at ``censor``.
 
-    Adds the share of rows on each bound to ``PPC_STATISTICS``. Drops
+    Adds the share of rows censored at each bound to ``PPC_STATISTICS``. Drops
     ``frac_below_0.05`` when ``lower`` >= 0.05 and ``frac_above_0.95`` when
     ``upper`` <= 0.95, because those scores are then censored.
     """
@@ -122,8 +122,8 @@ _OVERALL = "OVERALL"
 # the model is right. Blank where the number is context rather than a verdict.
 METRIC_GUIDANCE = {
     # data
-    "n_obs_censored_low": "rows known only to be <= lower",
-    "n_obs_censored_high": "rows known only to be >= upper",
+    "n_obs_censored_low": "rows known only to be < lower",
+    "n_obs_censored_high": "rows known only to be > upper",
     # sampling
     "divergences": "0 ideal; any is a warning",
     "divergence_rate": "0 ideal",
@@ -140,7 +140,7 @@ METRIC_GUIDANCE = {
     "rmse_ratio_max": "ideal <= 1; > 1 = over-confident",
     "rmse_loo": "lower; out-of-sample",
     "mae_loo": "lower; out-of-sample",
-    "rmse_uncensored": "lower; rows strictly inside the bounds",
+    "rmse_uncensored": "lower; uncensored rows",
     "crps": "lower; proper score, score units",
     "crps_loo": "lower; out-of-sample",
     # loo
@@ -247,9 +247,18 @@ def _predictive(trace: az.InferenceData) -> np.ndarray:
 
 
 def _observed(df: pd.DataFrame, bounds: "tuple[float, float] | None" = None) -> np.ndarray:
-    """The observed scores, clipped to ``bounds`` if given."""
+    """The observed scores, clipped to ``bounds`` if given.
+
+    Clipping puts the censored scores on the bounds. A score exactly on a
+    bound is not censored, so it is moved just inside to keep the two apart.
+    """
     y = df["performance"].to_numpy(dtype=float)
-    return np.clip(y, *bounds) if bounds is not None else y
+    if bounds is None:
+        return y
+    lower, upper = bounds
+    y = np.where(y == lower, np.nextafter(lower, 1.0), y)
+    y = np.where(y == upper, np.nextafter(upper, 0.0), y)
+    return np.clip(y, lower, upper)
 
 
 def _beta_parameters(trace: az.InferenceData, df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
@@ -282,8 +291,8 @@ def _pit(
 ) -> np.ndarray:
     """PIT per row; NaN for censored rows.
 
-    Rows strictly inside the bounds use the predictive conditional on being
-    inside, (F(y) - F(lower)) / (F(upper) - F(lower)), which is uniform
+    Uncensored rows use the predictive conditional on being inside the
+    bounds, (F(y) - F(lower)) / (F(upper) - F(lower)), which is uniform
     under a correct model. The mass on the bounds is checked by
     :func:`_censored_share_check`.
 
@@ -293,7 +302,7 @@ def _pit(
     lower, upper = censor
     below = _predictive_cdf(a, b, lower, weights)
     inside_mass = _predictive_cdf(a, b, upper, weights) - below
-    inside = (y > lower) & (y < upper)
+    inside = (y >= lower) & (y <= upper)
     with np.errstate(divide="ignore", invalid="ignore"):
         conditional = (cdf - below) / inside_mass
     # The clip only absorbs floating-point overshoot past the ends.
@@ -303,8 +312,8 @@ def _pit(
 def _censored_share_check(
     p_low: np.ndarray, p_high: np.ndarray, y: np.ndarray, censor: tuple[float, float], mask: np.ndarray
 ) -> dict:
-    """Compare the number of rows on each bound with the number the model
-    expects.
+    """Compare the number of rows censored at each bound with the number
+    the model expects.
 
     ``p_low`` / ``p_high`` are each row's predictive probability of being
     censored low / high. Under the model the count is a sum of independent
@@ -313,7 +322,7 @@ def _censored_share_check(
     """
     lower, upper = censor
     out = {}
-    for side, p, hit in (("low", p_low, y <= lower), ("high", p_high, y >= upper)):
+    for side, p, hit in (("low", p_low, y < lower), ("high", p_high, y > upper)):
         p, hit = p[mask], hit[mask]
         expected, variance = p.sum(), (p * (1.0 - p)).sum()
         out[f"censored_{side}"] = int(hit.sum())
@@ -329,14 +338,14 @@ def _log_score(
     weights: "np.ndarray | None",
 ) -> np.ndarray:
     """Log predictive probability of each score, censored at ``censor``:
-    log P(Y <= lower), log P(Y >= upper), or the log density."""
+    log P(Y < lower), log P(Y > upper), or the log density."""
     lower, upper = censor
     log_p = np.where(
-        y <= lower,
+        y < lower,
         log_beta_cdf(lower, a, b),
         np.where(
-            y >= upper,
-            log_beta_cdf(1.0 - upper, b, a),  # P(Y >= upper) under Beta(a, b)
+            y > upper,
+            log_beta_cdf(1.0 - upper, b, a),  # P(Y > upper) under Beta(a, b)
             stats.beta.logpdf(np.clip(y, lower, upper), a, b),
         ),
     )
@@ -464,7 +473,7 @@ def predictive_accuracy(
 
     Scored against the raw observed scores, not the censored ones the
     likelihood sees, so the boundary rows are judged honestly.
-    ``rmse_uncensored`` is the RMSE over the rows strictly inside ``censor``.
+    ``rmse_uncensored`` is the RMSE over the uncensored rows.
     """
     mu = _posterior_mu(trace, df)
     y = _observed(df)  # raw: the error a user of the index would see
@@ -506,7 +515,7 @@ def predictive_accuracy(
     if loo_mu is not None:
         totals["rmse_loo"] = rmse(everything, loo_mu)
         totals["mae_loo"] = float(np.abs(loo_mu - y).mean())
-    inside = (y > censor[0]) & (y < censor[1])
+    inside = (y >= censor[0]) & (y <= censor[1])
     totals["rmse_uncensored"] = rmse(inside, mu_mean)
     return per_benchmark, totals
 
@@ -653,8 +662,8 @@ def calibration(
     benchmark the share of observations inside each central interval (which
     should match the level) plus a Kolmogorov-Smirnov test of uniformity.
 
-    The PIT, coverage and KS test cover only the rows strictly inside
-    ``censor`` (``n_pit``), using the predictive conditional
+    The PIT, coverage and KS test cover only the uncensored rows
+    (``n_pit``), using the predictive conditional
     on being inside (see :func:`_pit`). Censored rows get a NaN PIT and are
     checked by count: ``censored_low`` / ``censored_high`` observed,
     ``*_expected`` under the model, and a z-score
@@ -732,7 +741,7 @@ def qq_data(
     - PIT against Uniform(0, 1): the calibration plot. Points on the diagonal
       mean the predictive distribution has the right shape; an S-curve means
       the intervals are systematically too wide or too narrow. It
-      covers only the rows strictly inside ``censor``.
+      covers only the uncensored rows.
       With ``loo_weights`` the PSIS-LOO PIT is added as ``pit_loo_sorted``,
       so the plot can show how much of any apparent over-width is the
       in-sample PIT scoring points against a fit that has already seen them.
@@ -780,8 +789,8 @@ def predictive_scores(
 
     Use this to compare fits with different censoring: score each with the
     same ``censor`` and pass the tables to :func:`compare_predictive_scores`.
-    A row at or below ``lower`` scores log P(Y <= lower), a row at or above
-    ``upper`` scores log P(Y >= upper), and the rest score the log density
+    A row below ``lower`` scores log P(Y < lower), a row above ``upper``
+    scores log P(Y > upper), and the rest score the log density
     (the censored likelihood score of Diks, Panchenko & van Dijk, 2011).
     ``censor`` should censor every score that any of the fits censored.
 
@@ -797,7 +806,7 @@ def predictive_scores(
     a, b = _beta_parameters(trace, df)
     y = _observed(df)
     scores = df[["Model", "benchmark", "performance"]].reset_index(drop=True)
-    scores["censored"] = np.where(y <= censor[0], "low", np.where(y >= censor[1], "high", ""))
+    scores["censored"] = np.where(y < censor[0], "low", np.where(y > censor[1], "high", ""))
     scores["log_score"] = _log_score(a, b, y, censor, loo_weights)
     scores["crps"] = _crps(a, b, y, censor, loo_weights)
     return scores
@@ -893,8 +902,8 @@ def evaluate_fit(
     """
     sampler_summary, sampler_parameters = sampler_diagnostics(trace)
     raw = _observed(df)
-    sampler_summary["n_obs_censored_low"] = int((raw <= censor[0]).sum())
-    sampler_summary["n_obs_censored_high"] = int((raw >= censor[1]).sum())
+    sampler_summary["n_obs_censored_low"] = int((raw < censor[0]).sum())
+    sampler_summary["n_obs_censored_high"] = int((raw > censor[1]).sum())
     thinned = _thin(trace, max_draws)
 
     loo_summary, loo_observations, weights = loo_diagnostics(thinned, df)

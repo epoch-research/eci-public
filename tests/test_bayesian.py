@@ -227,8 +227,8 @@ class TestCensoredLikelihood:
         y = np.array([0.0, 0.03, 0.05, 0.4, 0.7, 0.95, 0.99, 1.0])
         a, b = mu * kappa, (1 - mu) * kappa
         expected = np.where(
-            y <= 0.05, stats.beta.logcdf(0.05, a, b),
-            np.where(y >= 0.95, stats.beta.logsf(0.95, a, b), stats.beta.logpdf(y, a, b)),
+            y < 0.05, stats.beta.logcdf(0.05, a, b),
+            np.where(y > 0.95, stats.beta.logsf(0.95, a, b), stats.beta.logpdf(y, a, b)),
         )
         np.testing.assert_allclose(self._pointwise(mu, kappa, y), expected, rtol=1e-6)
 

@@ -206,17 +206,17 @@ def log_beta_lower_tail(x: float, a, b):
 def _censored_beta(name: str, mu, kappa, performance: np.ndarray, censor: tuple[float, float]):
     """The observed scores as a Beta censored at ``censor``.
 
-    A score at or below ``lower`` contributes log P(y <= lower), a score at
-    or above ``upper`` contributes log P(y >= upper), and the rest contribute
-    the Beta density. Each branch is evaluated only on its own rows, because
+    A score below ``lower`` contributes log P(y < lower), a score above
+    ``upper`` contributes log P(y > upper), and the rest, including scores
+    exactly on a bound, contribute the Beta density. Each branch is evaluated only on its own rows, because
     the incomplete beta is much slower than the density. Replicates are Beta
     draws clipped to the bounds.
     """
     lower, upper = censor
     observed = np.clip(performance, lower, upper)
-    low = np.flatnonzero(performance <= lower)
-    high = np.flatnonzero(performance >= upper)
-    mid = np.flatnonzero((performance > lower) & (performance < upper))
+    low = np.flatnonzero(performance < lower)
+    high = np.flatnonzero(performance > upper)
+    mid = np.flatnonzero((performance >= lower) & (performance <= upper))
 
     def logp(value, mu, kappa):
         a, b = mu * kappa, (1.0 - mu) * kappa
@@ -225,7 +225,7 @@ def _censored_beta(name: str, mu, kappa, performance: np.ndarray, censor: tuple[
             out[mid], pm.logp(pm.Beta.dist(a[mid], b[mid]), value[mid])
         )
         out = pt.set_subtensor(out[low], log_beta_lower_tail(lower, a[low], b[low]))
-        # P(Y >= upper) for Beta(a, b) is P(Y' <= 1 - upper) for Beta(b, a).
+        # P(Y > upper) for Beta(a, b) is P(Y' <= 1 - upper) for Beta(b, a).
         return pt.set_subtensor(
             out[high], log_beta_lower_tail(1.0 - upper, b[high], a[high])
         )
@@ -249,8 +249,8 @@ def build_bayesian_model(
         df: DataFrame with columns model_id, benchmark_id, performance,
             benchmark, Model.
         priors: hyperpriors; see :class:`BayesianPriors`.
-        censor: (lower, upper). Scores at or below ``lower`` or at or above
-            ``upper`` contribute the Beta's tail probability instead of its
+        censor: (lower, upper). Scores below ``lower`` or above ``upper``
+            contribute the Beta's tail probability instead of its
             density.
 
     Returns:

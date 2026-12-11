@@ -157,9 +157,10 @@ approaches 0 or 1. `sigma_b` is bounded above by 0.5 as the results are scores i
 are; a high value could be either high run-to-run variance or a poor fit of the 
 ECI modelling assumptions.
 
-Scores at or below 5% or at or above 95% are **censored** by default. For
-these the likelihood uses only the fact that the score is beyond the bound,
-through the Beta's tail probability `P(y <= 0.05)` or `P(y >= 0.95)`. Pass
+Scores below 5% or above 95% are **censored** by default. For these the
+likelihood uses only the fact that the score is beyond the bound, through
+the Beta's tail probability `P(y < 0.05)` or `P(y > 0.95)`. A score exactly
+on a bound is not censored. Pass
 `censor=(lower, upper)` to change the bounds.
 
 The priors are weakly informative:
@@ -255,10 +256,10 @@ to disk:
 | `forest` | Per benchmark: posterior mean and 90% interval of `sigma` and `difficulty` — the PDF's page 3 |
 | `qq` | Arrays for the PIT-uniform (in-sample and PSIS-LOO) and score QQ plots |
 
-Under censoring, the PIT, coverage and KS test cover only the rows strictly
-inside the bounds (`n_pit`). The censored rows are checked by count:
-`censored_low_z` and `censored_high_z` compare the number of rows on each
-bound with the number the model expects, and |z| above about 2 is a flag.
+Under censoring, the PIT, coverage and KS test cover only the uncensored
+rows (`n_pit`). The censored rows are checked by count:
+`censored_low_z` and `censored_high_z` compare the number of rows censored at
+each bound with the number the model expects, and |z| above about 2 is a flag.
 RMSE and MAE are scored against the raw scores.
 
 `elpd_loo` mixes probabilities (censored rows) with densities, so it cannot be

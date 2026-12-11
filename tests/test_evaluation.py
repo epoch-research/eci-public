@@ -18,6 +18,7 @@ from eci.bayesian import fit_bayesian_eci, log_beta_lower_tail  # noqa: E402
 from eci.evaluation import (  # noqa: E402
     DEFAULT_CENSOR,
     _crps,
+    _observed,
     _thin,
     compare_predictive_scores,
     evaluate_fit,
@@ -72,15 +73,15 @@ class TestCensoredScoring:
         results, df = evaluated
         metrics = results["metrics"].set_index("metric")["value"]
         y = df["performance"]
-        assert metrics["n_obs_censored_low"] == (y <= DEFAULT_CENSOR[0]).sum() > 0
-        assert metrics["n_obs_censored_high"] == (y >= DEFAULT_CENSOR[1]).sum() > 0
+        assert metrics["n_obs_censored_low"] == (y < DEFAULT_CENSOR[0]).sum() > 0
+        assert metrics["n_obs_censored_high"] == (y > DEFAULT_CENSOR[1]).sum() > 0
         assert "rmse_uncensored" in metrics
 
     def test_pit_covers_exactly_the_uncensored_rows(self, evaluated):
         results, df = evaluated
         pit = results["pit"]
         y = pit["performance"]
-        inside = (y > DEFAULT_CENSOR[0]) & (y < DEFAULT_CENSOR[1])
+        inside = (y >= DEFAULT_CENSOR[0]) & (y <= DEFAULT_CENSOR[1])
         assert pit.loc[~inside, ["pit", "pit_loo"]].isna().all().all()
         assert pit.loc[inside, ["pit", "pit_loo"]].notna().all().all()
         overall = results["calibration"].set_index("benchmark").loc["OVERALL"]
@@ -92,7 +93,7 @@ class TestCensoredScoring:
         results, df = evaluated
         overall = results["calibration"].set_index("benchmark").loc["OVERALL"]
         y = df["performance"]
-        assert overall["censored_low"] == (y <= DEFAULT_CENSOR[0]).sum()
+        assert overall["censored_low"] == (y < DEFAULT_CENSOR[0]).sum()
         for side in ("low", "high"):
             assert abs(overall[f"censored_{side}_z_loo"]) < 3
             assert overall[f"censored_{side}_expected_loo"] > 0
@@ -212,6 +213,13 @@ class TestPosteriorPredictiveChecks:
     def test_tail_shares_are_kept_while_the_bounds_leave_them_visible(self):
         assert "frac_below_0.05" not in ppc_statistics(DEFAULT_CENSOR)
         assert {"frac_below_0.05", "frac_above_0.95"} <= set(ppc_statistics((0.01, 0.99)))
+
+    def test_a_score_on_a_bound_is_not_censored(self):
+        df = pd.DataFrame({"performance": [0.01, 0.05, 0.5, 0.95, 0.99]})
+        statistics = ppc_statistics(DEFAULT_CENSOR)
+        y = _observed(df, DEFAULT_CENSOR)
+        assert statistics["frac_censored_low"](y) == pytest.approx(0.2)
+        assert statistics["frac_censored_high"](y) == pytest.approx(0.2)
 
     def test_spread_is_reproduced_when_the_model_is_right(self, evaluated):
         """The data are Beta draws around the curve, so each benchmark's
@@ -353,7 +361,7 @@ class TestPredictiveScores:
         scores = predictive_scores(thinned, df, DEFAULT_CENSOR, weights)
         assert scores["log_score"].sum() == pytest.approx(summary["elpd_loo"].iloc[0], abs=1e-6)
         assert (scores["crps"] >= 0).all()
-        assert (scores["censored"] == "low").sum() == (df["performance"] <= DEFAULT_CENSOR[0]).sum()
+        assert (scores["censored"] == "low").sum() == (df["performance"] < DEFAULT_CENSOR[0]).sum()
 
     def test_comparison_is_paired_and_checks_rows(self, fitted):
         draws, df = fitted
