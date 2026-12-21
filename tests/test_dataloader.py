@@ -211,7 +211,7 @@ class TestLoading:
 
     def test_min_mid_range_benchmarks_per_model(self, loaded, synthetic_zip):
         best = loaded.groupby(["model", "benchmark"])["performance"].max()
-        mid = best[best.between(0.1, 0.9)].groupby(level="model").size()
+        mid = best[best.between(0.05, 0.95)].groupby(level="model").size()
         out = _prepare(
             synthetic_zip, min_benchmarks_per_model=2, min_mid_range_benchmarks_per_model=2
         )

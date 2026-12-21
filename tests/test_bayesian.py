@@ -8,6 +8,7 @@ offline, and have a known ground truth to check recovery against.
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import stats
 from scipy.stats import spearmanr
 
 pytest.importorskip("pymc", reason="PyMC is required; reinstall with pip install -e .")
@@ -26,8 +27,8 @@ ANCHOR_LOW, ANCHOR_HIGH = "Claude 3.5 Sonnet", "GPT-5"
 N_MODELS, N_BENCHMARKS = 40, 30
 # Spread of the true capabilities and difficulties. Wider spreads put many
 # models far from a benchmark's difficulty, where the Beta draws land at 0 or
-# 1 and get clipped: at 3, a quarter of the scores are, against 3.5% in the
-# real data, and the clipping distorts the noise the fit can recover.
+# 1: at 3, a quarter of the scores do, against 3.5% in the real data, which
+# distorts the noise the fit can recover.
 SPREAD = 1.5
 
 # Small but enough to mix on data this size; the fit takes a few seconds.
@@ -113,13 +114,18 @@ class TestModelConstruction:
         with pytest.raises(ValueError, match=r"\[0, 1\]"):
             build_bayesian_model(df)
 
-    def test_rejects_boundary_scores_without_clipping(self, truth):
-        """The Beta has no density at 0 or 1, so clipping cannot be switched
-        off when the data touch either bound."""
+    def test_censoring_accepts_boundary_scores(self, truth):
+        """An exact 0 or 1 is just a censored row."""
         df = truth["df"].copy()
         df.loc[df.index[0], "performance"] = 0.0
-        with pytest.raises(ValueError, match="performance_clip_eps"):
-            build_bayesian_model(df, performance_clip_eps=0.0)
+        df.loc[df.index[1], "performance"] = 1.0
+        model = build_bayesian_model(df)
+        assert np.isfinite(model.compile_logp()(model.initial_point()))
+
+    @pytest.mark.parametrize("censor", [(0.0, 0.9), (0.2, 0.1), (0.1, 1.0)])
+    def test_rejects_bad_censor_bounds(self, truth, censor):
+        with pytest.raises(ValueError, match="censor bounds"):
+            build_bayesian_model(truth["df"], censor=censor)
 
     def test_priors_are_customisable(self, truth):
         """A changed hyperprior reaches the model."""
@@ -182,6 +188,73 @@ class TestModelConstruction:
         df = truth["df"]
         with pytest.raises(ValueError, match="two benchmarks"):
             build_bayesian_model(df[df["benchmark_id"] == df["benchmark_id"].iloc[0]])
+
+
+class TestCensoredLikelihood:
+    """The censored Beta: tail probabilities outside the bounds, density inside."""
+
+    CENSOR = (0.05, 0.95)
+
+    @staticmethod
+    def _rows(mu, kappa, y):
+        """A model whose every row has the given curve value and concentration."""
+        return pd.DataFrame({
+            "model_id": [f"m{i}" for i in range(len(y))],
+            "benchmark_id": ["b0", "b1"] * (len(y) // 2),
+            "performance": y,
+            "benchmark": ["B0", "B1"] * (len(y) // 2),
+            "Model": [f"M{i}" for i in range(len(y))],
+        })
+
+    def _pointwise(self, mu, kappa, y):
+        """Each row's log likelihood at curve value ``mu`` and concentration
+        ``kappa``, by fixing the parameters through pm.do."""
+        df = self._rows(mu, kappa, y)
+        model = build_bayesian_model(df, censor=self.CENSOR)
+        sigma = 0.5 / np.sqrt(kappa + 1.0)
+        # capability - difficulty = logit(mu) with slope 1 on both benchmarks
+        fixed = pm.do(model, {
+            "capability": np.full(len(y), np.log(mu / (1 - mu))),
+            "difficulty": np.zeros(2), "log_slope": np.zeros(2),
+            "sigma": np.full(2, sigma),
+        })
+        return fixed.compile_fn(
+            fixed.logp(vars=fixed["obs"], sum=False)[0], inputs=[], point_fn=False
+        )()
+
+    @pytest.mark.parametrize("mu, kappa", [(0.3, 24.0), (0.5, 170.0), (0.9, 50.0)])
+    def test_matches_scipy(self, mu, kappa):
+        y = np.array([0.0, 0.03, 0.05, 0.4, 0.7, 0.95, 0.99, 1.0])
+        a, b = mu * kappa, (1 - mu) * kappa
+        expected = np.where(
+            y < 0.05, stats.beta.logcdf(0.05, a, b),
+            np.where(y > 0.95, stats.beta.logsf(0.95, a, b), stats.beta.logpdf(y, a, b)),
+        )
+        np.testing.assert_allclose(self._pointwise(mu, kappa, y), expected, rtol=1e-6)
+
+    def test_far_tails_stay_finite(self):
+        """PyMC's own log CDF underflows to -inf here (and its censored upper
+        tail already near -37 nats); NUTS cannot recover from either."""
+        y = np.array([0.0, 1.0])
+        for mu, kappa in [(0.5, 2000.0), (0.999, 5000.0), (0.001, 5000.0)]:
+            logp = self._pointwise(mu, kappa, y)
+            assert np.isfinite(logp).all()
+            a, b = mu * kappa, (1 - mu) * kappa
+            expected = [stats.beta.logcdf(0.05, a, b), stats.beta.logsf(0.95, a, b)]
+            for got, want in zip(logp, expected):
+                if np.isfinite(want):
+                    assert got == pytest.approx(want, abs=1e-3)
+                else:
+                    assert got < -700
+
+    def test_replicates_are_censored(self, truth):
+        """Posterior predictive draws pile up on the bounds, never past them."""
+        model = build_bayesian_model(truth["df"], censor=self.CENSOR)
+        # The flat difficulty prior cannot be sampled; fix it at zero.
+        n_bench = len(model.coords["benchmark"])
+        model = pm.do(model, {"difficulty": np.zeros(n_bench)})
+        y = pm.draw(model["obs"], draws=50, random_seed=0)
+        assert y.min() == 0.05 and y.max() == 0.95
 
 
 class TestIdentifyingConstraints:

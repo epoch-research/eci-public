@@ -89,7 +89,7 @@ print(eci_df[["Model", "eci", "eci_ci_low", "eci_ci_high"]].head(10))
 ```
 
 `prepare_benchmark_data` drops models with fewer than 4 benchmarks scored in
-[0.1, 0.9] (`min_mid_range_benchmarks_per_model`; 0 turns it off).
+[0.05, 0.95] (`min_mid_range_benchmarks_per_model`; 0 turns it off).
 
 `fit_eci_model` is the least-squares fit and takes the same first argument,
 returning the same three objects:
@@ -156,6 +156,12 @@ approaches 0 or 1. `sigma_b` is bounded above by 0.5 as the results are scores i
 [0,1]. `sigma_b` varies per benchmark to reflect how noisy each benchmarks' results 
 are; a high value could be either high run-to-run variance or a poor fit of the 
 ECI modelling assumptions.
+
+Scores below 5% or above 95% are **censored** by default. For these the
+likelihood uses only the fact that the score is beyond the bound, through
+the Beta's tail probability `P(y < 0.05)` or `P(y > 0.95)`. A score exactly
+on a bound is not censored. Pass
+`censor=(lower, upper)` to change the bounds.
 
 The priors are weakly informative:
 
@@ -246,10 +252,35 @@ to disk:
 | `accuracy` | Per benchmark: bias, the predictive SD the model claims, and `rmse_ratio` |
 | `loo_summary`, `loo_observations` | `elpd_loo`, `p_loo`, and the Pareto k of every observation |
 | `ppc` | Posterior predictive p-values (mid-p) for mean, sd, variance, IQR, min, max, skew and tail shares |
-| `calibration`, `pit` | PIT per observation, coverage against nominal, KS test of uniformity — each both in-sample and PSIS-LOO (`_loo` suffix) |
+| `calibration`, `pit` | PIT per observation, coverage against nominal, KS test of uniformity and, under censoring, observed against expected censored counts — each both in-sample and PSIS-LOO (`_loo` suffix) |
 | `forest` | Per benchmark: posterior mean and 90% interval of `sigma` and `difficulty` — the PDF's page 3 |
 | `qq` | Arrays for the PIT-uniform (in-sample and PSIS-LOO) and score QQ plots |
 
+Under censoring, the PIT, coverage and KS test cover only the uncensored
+rows (`n_pit`). The censored rows are checked by count:
+`censored_low_z` and `censored_high_z` compare the number of rows censored at
+each bound with the number the model expects, and |z| above about 2 is a flag.
+RMSE and MAE are scored against the raw scores.
+
+`elpd_loo` mixes probabilities (censored rows) with densities, so it cannot be
+compared across fits with different bounds. To compare fits, score each with
+the same bounds, chosen so they censor every score that any of the fits
+censored:
+
+```python
+from eci.evaluation import compare_predictive_scores, loo_diagnostics, predictive_scores
+
+# One trace (draws["trace"]) per fit of the same df, each fitted with evaluate=True.
+traces = {"5%": draws_5["trace"], "1%": draws_1["trace"]}
+scores = {}
+for label, trace in traces.items():
+    _, _, weights = loo_diagnostics(trace, df)
+    scores[label] = predictive_scores(trace, df, censor=(0.05, 0.95), loo_weights=weights)
+print(compare_predictive_scores(scores, reference="5%"))
+```
+
+The table gives each fit's summed log score and mean CRPS, and their
+differences from the reference with standard errors.
 
 `evaluate=True` keeps the pointwise log likelihood and draws a replicated
 dataset per posterior draw, both of which are (draws × observations) arrays,

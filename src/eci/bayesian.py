@@ -1,9 +1,10 @@
 """
 Bayesian fitting for the Epoch Capabilities Index (ECI).
 
-Implements the IRT curve as the mean of a per-observation Beta 
-likelihood sampled by MCMC. See the README's "Bayesian fit" section 
-for the model, the priors, and how results are mapped onto the ECI scale.
+Implements the IRT curve as the mean of a per-observation Beta
+likelihood sampled by MCMC, censored by default below 5% and above 95%.
+See the README's "Bayesian fit" section for the model, the priors, and how
+results are mapped onto the ECI scale.
 
 Besides the priors dataclass, two public entry points build
 and fit the model: :func:`build_bayesian_model` assembles the plain
@@ -35,7 +36,14 @@ import pytensor.tensor as pt
 from pymc.distributions.transforms import ZeroSumTransform
 from pymc.step_methods.hmc.quadpotential import QuadPotentialFull
 
-from .evaluation import evaluate_fit
+from .evaluation import (
+    DEFAULT_CENSOR,
+    MAX_TAIL_RATIO,
+    MU_EPS,
+    TAIL_SWITCH,
+    evaluate_fit,
+    validate_censor,
+)
 
 # The anchor model names are matched against the "Model" column of the fit
 # input, i.e. the Airtable "Model aggregation" names. Renaming an aggregation
@@ -47,10 +55,6 @@ DEFAULT_ANCHOR_MODEL_HIGH = "GPT-5"
 DEFAULT_ANCHOR_ECI_HIGH = 150.0
 
 _MIN_ANCHOR_SPREAD = 1e-12
-
-# Keeps the Beta parameters away from 0 when the curve saturates; well inside
-# the clipping applied to the observed scores.
-_MU_EPS = 1e-6
 
 # The Beta's SD at mu = 0.5 is 1 / (2 sqrt(kappa + 1)), which reaches 0.5 only
 # as kappa -> 0, so the per-benchmark SD must stay below it.
@@ -163,28 +167,80 @@ def _index_data(df: pd.DataFrame):
     )
 
 
-def _prepare_performance(df: pd.DataFrame, performance_clip_eps: float) -> np.ndarray:
-    """Validate the observed scores and clip them into the Beta's open support."""
+def _validated_performance(df: pd.DataFrame) -> np.ndarray:
     performance = df["performance"].to_numpy(dtype=float)
     if np.isnan(performance).any():
         raise ValueError("Performance data contains NaN values")
     if (performance < 0).any() or (performance > 1).any():
         raise ValueError("Performance scores must be in [0, 1] range")
-    at_boundary = ((performance <= 0) | (performance >= 1)).sum()
-    if performance_clip_eps <= 0:
-        if at_boundary:
-            raise ValueError(
-                f"{at_boundary} scores sit at exactly 0 or 1, where the Beta "
-                "likelihood has no density; performance_clip_eps must be > 0"
-            )
-        return performance
-    return np.clip(performance, performance_clip_eps, 1.0 - performance_clip_eps)
+    return performance
+
+
+def log_beta_lower_tail(x: float, a, b):
+    """log P(Y <= x) for Y ~ Beta(a, b), elementwise. Stays finite far into
+    the tail.
+
+    PyMC's log CDF is log(betainc), which underflows to -inf near -700 with
+    a NaN gradient, and NUTS cannot recover from that. Below TAIL_SWITCH this
+    uses the series
+    I_x(a, b) = x^a (1 - x)^b / (a B(a, b)) * 2F1(a + b, 1; a + 1; x),
+    with the 2F1 factor approximated by a geometric sum of ratio
+    r = x (a + b) / (a + 1). The error is at most log(10) nats for r below
+    MAX_TAIL_RATIO. The unused branch is given a = b = 1 so its NaN gradient
+    does not pass through the switch.
+    """
+    log_beta = pt.gammaln(a) + pt.gammaln(b) - pt.gammaln(a + b)
+    ratio = x * (a + b) / (a + 1.0)
+    asymptotic = (
+        a * np.log(x) + b * np.log1p(-x) - pt.log(a) - log_beta
+        - pt.log1p(-pt.minimum(ratio, MAX_TAIL_RATIO))
+    )
+    # The series needs ratio < 1. A large b with a small a can give a very
+    # negative leading term when the probability is near 1; the direct form
+    # handles that case.
+    far = (asymptotic < TAIL_SWITCH) & (ratio < MAX_TAIL_RATIO)
+    direct = pt.log(pt.betainc(pt.switch(far, 1.0, a), pt.switch(far, 1.0, b), x))
+    return pt.switch(far, asymptotic, direct)
+
+
+def _censored_beta(name: str, mu, kappa, performance: np.ndarray, censor: tuple[float, float]):
+    """The observed scores as a Beta censored at ``censor``.
+
+    A score below ``lower`` contributes log P(y < lower), a score above
+    ``upper`` contributes log P(y > upper), and the rest, including scores
+    exactly on a bound, contribute the Beta density. Each branch is evaluated only on its own rows, because
+    the incomplete beta is much slower than the density. Replicates are Beta
+    draws clipped to the bounds.
+    """
+    lower, upper = censor
+    observed = np.clip(performance, lower, upper)
+    low = np.flatnonzero(performance < lower)
+    high = np.flatnonzero(performance > upper)
+    mid = np.flatnonzero((performance >= lower) & (performance <= upper))
+
+    def logp(value, mu, kappa):
+        a, b = mu * kappa, (1.0 - mu) * kappa
+        out = pt.zeros_like(value)
+        out = pt.set_subtensor(
+            out[mid], pm.logp(pm.Beta.dist(a[mid], b[mid]), value[mid])
+        )
+        out = pt.set_subtensor(out[low], log_beta_lower_tail(lower, a[low], b[low]))
+        # P(Y > upper) for Beta(a, b) is P(Y' <= 1 - upper) for Beta(b, a).
+        return pt.set_subtensor(
+            out[high], log_beta_lower_tail(1.0 - upper, b[high], a[high])
+        )
+
+    def random(mu, kappa, rng=None, size=None):
+        draws = rng.beta(mu * kappa, (1.0 - mu) * kappa, size=size)
+        return np.clip(draws, lower, upper)
+
+    return pm.CustomDist(name, mu, kappa, logp=logp, random=random, observed=observed)
 
 
 def build_bayesian_model(
     df: pd.DataFrame,
     priors: BayesianPriors = BayesianPriors(),
-    performance_clip_eps: float = 1e-3,
+    censor: tuple[float, float] = DEFAULT_CENSOR,
 ) -> pm.Model:
     """
     Build the PyMC model, ready to sample from or inspect.
@@ -193,16 +249,9 @@ def build_bayesian_model(
         df: DataFrame with columns model_id, benchmark_id, performance,
             benchmark, Model.
         priors: hyperpriors; see :class:`BayesianPriors`.
-        performance_clip_eps: clip performance into [eps, 1 - eps]. The Beta
-            likelihood has no density at exactly 0 or 1, so this must be
-            positive whenever the data touch either bound.
-
-            It is not a free numerical tolerance. Most boundary rows fit a
-            shape parameter mu*kappa < 1, where the Beta density *diverges*
-            as the value goes to 0 - so shrinking eps hands the likelihood an
-            unbounded reward for pushing those rows' mu down, and the model
-            pays for it by lowering the capability of the models involved and
-            raising the sigma of the benchmarks carrying the zeros.
+        censor: (lower, upper). Scores below ``lower`` or above ``upper``
+            contribute the Beta's tail probability instead of its
+            density.
 
     Returns:
         A ``pm.Model`` whose coordinates are the model and benchmark *names*
@@ -211,7 +260,8 @@ def build_bayesian_model(
     _, model_names, _, bench_names, model_idx, bench_idx = _index_data(df)
     if len(bench_names) < 2:
         raise ValueError("the fit needs at least two benchmarks")
-    performance = _prepare_performance(df, performance_clip_eps)
+    validate_censor(censor)
+    performance = _validated_performance(df)
 
     coords = {"model": model_names, "benchmark": bench_names}
     with pm.Model(coords=coords) as model:
@@ -255,14 +305,9 @@ def build_bayesian_model(
         slope = pm.Deterministic("slope", pm.math.exp(log_slope), dims="benchmark")
 
         eta = slope[bench_idx] * (capability[model_idx] - difficulty[bench_idx])
-        mu = pm.math.clip(pm.math.sigmoid(eta), _MU_EPS, 1.0 - _MU_EPS)
+        mu = pm.math.clip(pm.math.sigmoid(eta), MU_EPS, 1.0 - MU_EPS)
         kappa_obs = kappa[bench_idx]
-        pm.Beta(
-            "obs",
-            alpha=mu * kappa_obs,
-            beta=(1.0 - mu) * kappa_obs,
-            observed=performance,
-        )
+        _censored_beta("obs", mu, kappa_obs, performance, censor)
     return model
 
 
@@ -471,7 +516,6 @@ def _sample(
 def fit_bayesian_eci(
     df: pd.DataFrame,
     priors: BayesianPriors = BayesianPriors(),
-    performance_clip_eps: float = 1e-3,
     draws: "int | None" = None,
     tune: "int | None" = None,
     chains: int = 4,
@@ -488,6 +532,7 @@ def fit_bayesian_eci(
     evaluation_max_draws: int = 2000,
     progressbar: bool = True,
     sampler_kwargs: "dict | None" = None,
+    censor: tuple[float, float] = DEFAULT_CENSOR,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """
     Fit the Bayesian IRT model and return ECI-scale scores with credible
@@ -497,7 +542,6 @@ def fit_bayesian_eci(
         df: DataFrame with columns model_id, benchmark_id, performance,
             benchmark, Model.
         priors: hyperpriors; see :class:`BayesianPriors`.
-        performance_clip_eps: clip performance into [eps, 1 - eps].
         draws: posterior draws kept per chain. By default each stage starts
             small and adds draws until the fit passes the convergence checks
             (no divergences, bulk ESS at least 400 and r_hat at most 1.01):
@@ -534,6 +578,8 @@ def fit_bayesian_eci(
             per-observation metrics.
         progressbar: show the sampling progress bar.
         sampler_kwargs: extra keyword arguments forwarded to ``pm.sample``.
+        censor: (lower, upper) bounds outside which scores are censored; see
+            :func:`build_bayesian_model`.
 
     Returns:
         (eci_df, edi_df, draws), everything on the ECI scale:
@@ -569,7 +615,7 @@ def fit_bayesian_eci(
 
     sample_kwargs = dict(sampler_kwargs or {})
 
-    pymc_model = build_bayesian_model(df, priors, performance_clip_eps)
+    pymc_model = build_bayesian_model(df, priors, censor)
     trace, started_from, attempts = _sample(
         pymc_model,
         draws=draws, tune=tune, chains=chains, target_accept=target_accept,
@@ -626,7 +672,7 @@ def fit_bayesian_eci(
         draws_out["evaluation"] = evaluate_fit(
             trace, df,
             max_draws=evaluation_max_draws,
-            performance_clip_eps=performance_clip_eps,
+            censor=censor,
         )
 
     def summarise(values: np.ndarray, name: str) -> dict[str, np.ndarray]:
